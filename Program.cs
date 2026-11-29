@@ -109,7 +109,7 @@ app.MapPost("/api/tts", async (TtsRequest req) =>
     if (clean.Length == 0) return Results.BadRequest();
     if (clean.Length > 1000) clean = clean[..1000];
 
-    var voiceName = req.Lang == "fr" ? "fr-FR-HenriNeural" : "en-GB-RyanNeural";
+    var voiceName = req.Lang == "fr" ? "fr-FR-RemyMultilingualNeural" : "en-US-AvaMultilingualNeural";
     var tempFile = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.mp3");
 
     try
