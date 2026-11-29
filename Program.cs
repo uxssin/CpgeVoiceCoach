@@ -16,6 +16,7 @@ var apiKey = builder.Configuration["GEMINI_API_KEY"] ?? "";
 var passcode = builder.Configuration["CLASS_PASSCODE"] ?? "";
 
 builder.Services.AddHttpClient("gemini", c => c.Timeout = TimeSpan.FromSeconds(60));
+builder.Services.AddHttpClient("tts", c => { c.BaseAddress = new Uri("http://127.0.0.1:5005"); c.Timeout = TimeSpan.FromSeconds(15); });
 builder.Services.AddRateLimiter(o =>
 {
     o.RejectionStatusCode = 429;
@@ -101,7 +102,7 @@ app.MapPost("/api/chat", async (ChatRequest req, IHttpClientFactory http) =>
 }).RequireRateLimiting("chat");
 
 
-app.MapPost("/api/tts", async (TtsRequest req) =>
+app.MapPost("/api/tts", async (TtsRequest req, IHttpClientFactory http) =>
 {
     if (!SafeEquals(req.Passcode ?? "", passcode))
         return Results.Json(new { error = "Wrong passcode." }, statusCode: 401);
@@ -109,9 +110,27 @@ app.MapPost("/api/tts", async (TtsRequest req) =>
     var clean = (req.Text ?? "").Trim();
     if (clean.Length == 0) return Results.BadRequest();
     if (clean.Length > 1000) clean = clean[..1000];
-    
-    var voiceName = req.Lang == "fr" ? "fr-FR-RemyMultilingualNeural" : "en-US-AvaMultilingualNeural";
 
+    var voiceName = req.Lang == "fr" ? "fr-FR-RemyMultilingualNeural" : "en-US-AvaMultilingualNeural";
+    var sw = System.Diagnostics.Stopwatch.StartNew();
+
+    // 1) Fast path: the long-lived worker (no Python start-up per request).
+    try
+    {
+        var res = await http.CreateClient("tts").PostAsJsonAsync("/tts", new { text = clean, voice = voiceName, rate = "+8%" });
+        if (res.IsSuccessStatusCode)
+        {
+            var bytes = await res.Content.ReadAsByteArrayAsync();
+            if (bytes.Length > 0)
+            {
+                app.Logger.LogInformation("TTS worker: {Ms} ms, {Bytes} bytes", sw.ElapsedMilliseconds, bytes.Length);
+                return Results.File(bytes, "audio/mpeg");
+            }
+        }
+    }
+    catch (Exception ex) { app.Logger.LogWarning("TTS worker unavailable ({Msg}); using CLI fallback", ex.Message); }
+
+    // 2) Fallback: spawn the CLI (slow, but works if the worker is down).
     try
     {
         var psi = new System.Diagnostics.ProcessStartInfo
@@ -121,30 +140,23 @@ app.MapPost("/api/tts", async (TtsRequest req) =>
             RedirectStandardError = true,
             UseShellExecute = false
         };
-        psi.ArgumentList.Add("--voice");
-        psi.ArgumentList.Add(voiceName);
+        psi.ArgumentList.Add("--voice"); psi.ArgumentList.Add(voiceName);
         psi.ArgumentList.Add("--rate=+8%");
-        psi.ArgumentList.Add("--text");
-        psi.ArgumentList.Add(clean);
+        psi.ArgumentList.Add("--text"); psi.ArgumentList.Add(clean);
 
-        using var proc = System.Diagnostics.Process.Start(psi)!;
-        using var ms = new MemoryStream();
-        await proc.StandardOutput.BaseStream.CopyToAsync(ms);
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var proc = System.Diagnostics.Process.Start(psi)!;
+        var err = proc.StandardError.ReadToEndAsync(cts.Token); // drain so the pipe never blocks
+        using var ms = new MemoryStream();
+        await proc.StandardOutput.BaseStream.CopyToAsync(ms, cts.Token);
         await proc.WaitForExitAsync(cts.Token);
 
-        if (proc.ExitCode == 0 && ms.Length > 0)
-            return Results.File(ms.ToArray(), "audio/mpeg");
-
+        app.Logger.LogInformation("TTS CLI fallback: {Ms} ms", sw.ElapsedMilliseconds);
+        if (proc.ExitCode == 0 && ms.Length > 0) return Results.File(ms.ToArray(), "audio/mpeg");
         return Results.StatusCode(502);
     }
-    catch
-    {
-        return Results.StatusCode(502);
-    }
+    catch { return Results.StatusCode(502); }
 }).RequireRateLimiting("chat");
-
-
 
 app.Run();
 
