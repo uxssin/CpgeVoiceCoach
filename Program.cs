@@ -100,6 +100,7 @@ app.MapPost("/api/chat", async (ChatRequest req, IHttpClientFactory http) =>
     }
 }).RequireRateLimiting("chat");
 
+
 app.MapPost("/api/tts", async (TtsRequest req) =>
 {
     if (!SafeEquals(req.Passcode ?? "", passcode))
@@ -108,9 +109,8 @@ app.MapPost("/api/tts", async (TtsRequest req) =>
     var clean = (req.Text ?? "").Trim();
     if (clean.Length == 0) return Results.BadRequest();
     if (clean.Length > 1000) clean = clean[..1000];
-
+    
     var voiceName = req.Lang == "fr" ? "fr-FR-RemyMultilingualNeural" : "en-US-AvaMultilingualNeural";
-    var tempFile = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.mp3");
 
     try
     {
@@ -123,35 +123,27 @@ app.MapPost("/api/tts", async (TtsRequest req) =>
         };
         psi.ArgumentList.Add("--voice");
         psi.ArgumentList.Add(voiceName);
+        psi.ArgumentList.Add("--rate=+8%");
         psi.ArgumentList.Add("--text");
         psi.ArgumentList.Add(clean);
-        psi.ArgumentList.Add("--write-media");
-        psi.ArgumentList.Add(tempFile);
 
         using var proc = System.Diagnostics.Process.Start(psi)!;
+        using var ms = new MemoryStream();
+        await proc.StandardOutput.BaseStream.CopyToAsync(ms);
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         await proc.WaitForExitAsync(cts.Token);
 
-        if (proc.ExitCode == 0 && File.Exists(tempFile))
-        {
-            var bytes = await File.ReadAllBytesAsync(tempFile);
-            return Results.File(bytes, "audio/mpeg");
-        }
+        if (proc.ExitCode == 0 && ms.Length > 0)
+            return Results.File(ms.ToArray(), "audio/mpeg");
 
-        var err = await proc.StandardError.ReadToEndAsync();
-        app.Logger.LogWarning("edge-tts exited {Code}: {Err}", proc.ExitCode, err);
         return Results.StatusCode(502);
     }
-    catch (Exception ex)
+    catch
     {
-        app.Logger.LogWarning(ex, "edge-tts failed");
         return Results.StatusCode(502);
-    }
-    finally
-    {
-        if (File.Exists(tempFile)) try { File.Delete(tempFile); } catch { }
     }
 }).RequireRateLimiting("chat");
+
 
 
 app.Run();
