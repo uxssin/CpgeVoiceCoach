@@ -10,5 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 python3
 
 WORKDIR /app
 COPY --from=build /app .
+COPY tts_worker.py /app/tts_worker.py
 # Render injects PORT at runtime; Program.cs binds to it.
-ENTRYPOINT ["dotnet", "CpgeVoiceCoach.dll"]
+# The TTS worker stays alive in the background; the CLI in Program.cs remains as a fallback.
+ENTRYPOINT ["sh", "-c", "python3 /app/tts_worker.py & exec dotnet CpgeVoiceCoach.dll"]
