@@ -837,24 +837,41 @@ async function meter(a){
       level(Math.min(1,buf.reduce((s,v)=>s+v,0)/buf.length/90)); requestAnimationFrame(tick); })();
   }catch{ fake(()=>currentAudio===a); }
 }
+// Split into 2 chunks: the first sentence is synthesised alone (fast start), the rest is prefetched while it plays.
+function splitForSpeech(t){
+  const s=(t.match(/[^.!?…]+(?:[.!?…]+["»”)]*|$)\s*/g)||[t]).map(x=>x.trim()).filter(Boolean);
+  return s.length<2?[t]:[s[0],s.slice(1).join(' ')];
+}
+function fetchTts(text){
+  const p=fetch('/api/tts',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({passcode:pass,lang:lang.slice(0,2),text})}).then(r=>{ if(!r.ok) throw new Error('tts'); return r.blob(); });
+  p.catch(()=>{}); return p;
+}
+function playBlob(blob,my){
+  return new Promise(async(res,rej)=>{
+    const url=URL.createObjectURL(blob), a=new Audio(url); currentAudio=a; let over=false;
+    const fin=()=>{ if(over) return; over=true; URL.revokeObjectURL(url); if(currentAudio===a) currentAudio=null; res(); };
+    a.onended=fin; a.onpause=fin; a.onerror=()=>{ if(!over){ over=true; URL.revokeObjectURL(url); rej(new Error('audio')); } };
+    try{ await meter(a); if(my!==speakId){ fin(); return; } await a.play(); }catch(e){ over=true; rej(e); }
+  });
+}
 async function speak(text){
   stopAudio(); const my=++speakId; const clean=text.replace(/[*_#`>]/g,'');
   const done=()=>{ if(my===speakId) setState('idle'); };
   setState('speaking');
+  const parts=splitForSpeech(clean); let i=0;
   try{
-    const r=await fetch('/api/tts',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({passcode:pass,lang:lang.slice(0,2),text:clean})});
-    if(!r.ok) throw new Error();
-    const url=URL.createObjectURL(await r.blob());
-    if(my!==speakId){ URL.revokeObjectURL(url); return; }
-    const a=new Audio(url); currentAudio=a;
-    a.onended=()=>{ URL.revokeObjectURL(url); if(currentAudio===a) currentAudio=null; done(); };
-    await meter(a); if(my!==speakId) return;
-    await a.play();
+    let pending=fetchTts(parts[0]);
+    for(;i<parts.length;i++){
+      const blob=await pending; if(my!==speakId) return;
+      pending=i+1<parts.length?fetchTts(parts[i+1]):null;   // prefetch next chunk while this one plays
+      await playBlob(blob,my); if(my!==speakId) return;
+    }
+    done();
   }catch{
-    currentAudio=null; if(my!==speakId) return;
+    if(my!==speakId) return;
     if(!('speechSynthesis' in window)){ done(); return; }
-    const u=new SpeechSynthesisUtterance(clean); u.lang=lang; u.rate=1;
+    const u=new SpeechSynthesisUtterance(parts.slice(i).join(' ')); u.lang=lang; u.rate=1;
     const v=speechSynthesis.getVoices().find(v=>v.lang===lang)||speechSynthesis.getVoices().find(v=>v.lang.startsWith(lang.slice(0,2)));
     if(v) u.voice=v;
     u.onend=u.onerror=done; speechSynthesis.speak(u);
