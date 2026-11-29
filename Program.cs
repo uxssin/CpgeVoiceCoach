@@ -100,7 +100,7 @@ app.MapPost("/api/chat", async (ChatRequest req, IHttpClientFactory http) =>
     }
 }).RequireRateLimiting("chat");
 
-app.MapPost("/api/tts", async (TtsRequest req, IHttpClientFactory http) =>
+app.MapPost("/api/tts", async (TtsRequest req) =>
 {
     if (!SafeEquals(req.Passcode ?? "", passcode))
         return Results.Json(new { error = "Wrong passcode." }, statusCode: 401);
@@ -109,69 +109,50 @@ app.MapPost("/api/tts", async (TtsRequest req, IHttpClientFactory http) =>
     if (clean.Length == 0) return Results.BadRequest();
     if (clean.Length > 1000) clean = clean[..1000];
 
-    var isFr = req.Lang == "fr";
-    var voiceName = isFr ? "Charon" : "Kore";
-    var style = isFr
-        ? "Speak in clear, natural French like a calm, demanding university oral examiner."
-        : "Speak in clear, natural English like a calm, demanding university oral examiner.";
-
-    var payload = new JsonObject
-    {
-        ["contents"] = new JsonArray(new JsonObject
-        {
-            ["role"] = "user",
-            ["parts"] = new JsonArray(new JsonObject
-            {
-                ["text"] = clean,
-                ["speechMetadata"] = new JsonObject { ["style"] = style }
-            })
-        }),
-        ["generationConfig"] = new JsonObject
-        {
-            ["responseModalities"] = new JsonArray("AUDIO"),
-            ["speechConfig"] = new JsonObject
-            {
-                ["voiceConfig"] = new JsonObject
-                {
-                    ["prebuiltVoiceConfig"] = new JsonObject { ["voiceName"] = voiceName }
-                }
-            }
-        }
-    };
-
-    var msg = new HttpRequestMessage(HttpMethod.Post,
-        $"https://generativelanguage.googleapis.com/v1beta/models/{TtsModel}:generateContent")
-    {
-        Content = JsonContent.Create(payload)
-    };
-    msg.Headers.Add("x-goog-api-key", apiKey);
+    var voiceName = req.Lang == "fr" ? "fr-FR-HenriNeural" : "en-GB-RyanNeural";
+    var tempFile = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.mp3");
 
     try
     {
-        var res = await http.CreateClient("gemini").SendAsync(msg);
-        var raw = await res.Content.ReadAsStringAsync();
-        if (!res.IsSuccessStatusCode)
+        var psi = new System.Diagnostics.ProcessStartInfo
         {
-            app.Logger.LogWarning("Gemini TTS {Status}: {Body}", (int)res.StatusCode, raw);
-            return Results.StatusCode(502);
+            FileName = "edge-tts",
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false
+        };
+        psi.ArgumentList.Add("--voice");
+        psi.ArgumentList.Add(voiceName);
+        psi.ArgumentList.Add("--text");
+        psi.ArgumentList.Add(clean);
+        psi.ArgumentList.Add("--write-media");
+        psi.ArgumentList.Add(tempFile);
+
+        using var proc = System.Diagnostics.Process.Start(psi)!;
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await proc.WaitForExitAsync(cts.Token);
+
+        if (proc.ExitCode == 0 && File.Exists(tempFile))
+        {
+            var bytes = await File.ReadAllBytesAsync(tempFile);
+            return Results.File(bytes, "audio/mpeg");
         }
 
-        var b64 = JsonNode.Parse(raw)?["candidates"]?[0]?["content"]?["parts"]?[0]?["inlineData"]?["data"]?.GetValue<string>();
-        if (string.IsNullOrEmpty(b64))
-        {
-            app.Logger.LogWarning("Gemini TTS returned no audio payload: {Body}", raw);
-            return Results.StatusCode(502);
-        }
-
-        var audioBytes = Convert.FromBase64String(b64);
-        return Results.File(audioBytes, "audio/wav");
+        var err = await proc.StandardError.ReadToEndAsync();
+        app.Logger.LogWarning("edge-tts exited {Code}: {Err}", proc.ExitCode, err);
+        return Results.StatusCode(502);
     }
     catch (Exception ex)
     {
-        app.Logger.LogWarning(ex, "Gemini TTS failed");
+        app.Logger.LogWarning(ex, "edge-tts failed");
         return Results.StatusCode(502);
     }
+    finally
+    {
+        if (File.Exists(tempFile)) try { File.Delete(tempFile); } catch { }
+    }
 }).RequireRateLimiting("chat");
+
 
 app.Run();
 
